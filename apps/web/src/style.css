@@ -1,0 +1,34 @@
+@import "tailwindcss";
+
+@theme {
+  --color-paper: #faf9f5;
+  --color-ink: #20372f;
+  --color-muted: #526058;
+  --color-line: #d6d7cd;
+  --font-display: Georgia, "Times New Roman", serif;
+  --font-sans: "Segoe UI", system-ui, sans-serif;
+}
+
+@layer base {
+  body { @apply bg-paper font-sans text-ink; }
+  h1, h2, .heading { @apply font-display leading-tight tracking-tight; }
+  h1 { font-size: clamp(2.6rem, 5.4vw, 5.5rem); line-height: 1; }
+  h2, .heading { font-size: 1.65rem; }
+  button { @apply min-h-11 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50; }
+  :focus-visible { outline: 3px solid #965320; outline-offset: 3px; }
+  label { @apply text-sm font-medium; }
+  input, select, textarea {
+    @apply mt-2 block w-full rounded-md border border-muted bg-white p-3 text-base font-normal;
+  }
+  dialog { @apply m-auto w-[min(92vw,30rem)] rounded-xl bg-paper text-ink; }
+  dialog::backdrop { background: #11241e85; }
+}
+
+@layer components {
+  .wrap { width: min(90%, 1280px); margin-inline: auto; }
+  .hero { @apply overflow-hidden rounded-2xl bg-[#eeeae0]; }
+  .eyebrow { @apply text-xs font-semibold tracking-[.16em] uppercase; }
+  .primary { @apply inline-flex items-center justify-center gap-3 rounded-full bg-ink px-6 py-3 text-sm font-medium text-white enabled:hover:bg-[#395948] motion-safe:transition-colors; }
+  .tab { @apply border-b-2 border-transparent py-4 text-sm font-medium text-muted aria-pressed:border-ink aria-pressed:text-ink; }
+  .card { @apply rounded-xl border border-line bg-white hover:border-muted motion-safe:transition-colors; }
+}
