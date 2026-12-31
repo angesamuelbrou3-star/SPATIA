@@ -40,6 +40,8 @@ Le SDK Auth gère la session et le nom affiché dans les métadonnées du profil
 
 Se déconnecter via **Mon profil** masque les projets et revient à la page d’accueil.
 
+**Mot de passe oublié ?** envoie un lien Supabase vers l’origine courante, qui doit figurer dans Auth > URL Configuration > Redirect URLs. **Mon profil > Changer mon mot de passe** vérifie d’abord le mot de passe actuel. Dans les deux cas, les autres sessions sont révoquées ; un jeton d’accès déjà émis reste valable jusqu’à son expiration.
+
 Appliquer les migrations dans l’ordre. Dans l’espace privé, ouvrir **Photos** sur la carte d’un projet. Le navigateur réencode chaque JPEG, PNG ou WebP (12 Mo maximum) en WebP sans métadonnées originales, 2 400 px de côté maximum. Le bucket privé `room-photos` limite chaque fichier à 5 Mo. Le chemin `projet/uuid.webp` associe les photos au projet ; les projets archivés sont en lecture seule.
 
 ## Analyse locale et studio

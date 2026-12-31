@@ -119,3 +119,85 @@ test('ne pas écraser des données locales illisibles', async ({ page }) => {
   await expect(page.getByText('Aucun projet en cours')).toBeVisible()
   expect(await page.evaluate(() => localStorage.getItem('spatia.projects.v1'))).toBe('invalid')
 })
+
+test('mot de passe oublié : demande un lien puis choisit un nouveau mot de passe', async ({ page }, info) => {
+  await server(page, false)
+  let recover = 0
+  const updates: unknown[] = []
+  await page.route('https://spatia.test/auth/v1/recover**', route => {
+    recover++
+    expect(route.request().postDataJSON().email).toBe(user.email)
+    expect(new URL(route.request().url()).searchParams.get('redirect_to')).toBe('http://127.0.0.1:5187')
+    return route.fulfill({ json: {} })
+  })
+  await page.route('https://spatia.test/auth/v1/user', route => {
+    if (route.request().method() === 'PUT') updates.push(route.request().postDataJSON().password)
+    return route.fulfill({ json: user })
+  })
+  await page.route('https://spatia.test/auth/v1/logout**', route => route.fulfill({ status: 204 }))
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Se connecter' }).click()
+  await page.getByRole('button', { name: 'Mot de passe oublié ?' }).click()
+  await page.getByLabel('Adresse e-mail').fill(user.email)
+  await page.getByRole('button', { name: 'Recevoir un lien' }).click()
+  await expect(page.getByText(/un lien vient d’être envoyé/)).toBeVisible()
+  expect(recover).toBe(1)
+
+  const jwt = ['{"alg":"HS256","typ":"JWT"}', '{"sub":"fixture","exp":4102444800}', 'x']
+    .map(part => Buffer.from(part).toString('base64url')).join('.')
+  await page.goto('about:blank')
+  await page.goto(`/#access_token=${jwt}&refresh_token=fixture&expires_in=3600&token_type=bearer&type=recovery`)
+  await expect(page.getByRole('heading', { name: 'Nouveau mot de passe' })).toBeVisible()
+  await page.getByRole('textbox', { name: 'Nouveau mot de passe' }).fill('nouveau-secret')
+  await page.getByLabel('Confirmer le mot de passe').fill('autre-secret')
+  await page.getByRole('button', { name: 'Enregistrer le mot de passe' }).click()
+  await expect(page.getByText('Les deux mots de passe sont différents.')).toBeVisible()
+  expect(updates).toEqual([])
+  await page.getByLabel('Confirmer le mot de passe').fill('nouveau-secret')
+  await page.getByRole('button', { name: 'Enregistrer le mot de passe' }).click()
+  await expect(page.getByText(/Mot de passe modifié/)).toBeVisible()
+  expect(updates).toEqual(['nouveau-secret'])
+})
+
+test('changer le mot de passe exige le mot de passe actuel', async ({ page }) => {
+  await server(page)
+  const updates: unknown[] = []
+  const scopes: unknown[] = []
+  await page.route('https://spatia.test/auth/v1/token**', route =>
+    route.request().postDataJSON().password === 'ancien-secret'
+      ? route.fulfill({ json: session })
+      : route.fulfill({ status: 400, json: { error_code: 'invalid_credentials', msg: 'Invalid login credentials' } }))
+  await page.route('https://spatia.test/auth/v1/user', route => {
+    if (route.request().method() === 'PUT') updates.push(route.request().postDataJSON().password)
+    return route.fulfill({ json: user })
+  })
+  await page.route('https://spatia.test/auth/v1/logout**', route => {
+    scopes.push(new URL(route.request().url()).searchParams.get('scope'))
+    return route.fulfill({ status: 204 })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Mon profil' }).click()
+  await page.getByRole('button', { name: 'Changer mon mot de passe' }).click()
+  for (const current of ['mauvais', 'ancien-secret']) {
+    await page.getByLabel('Mot de passe actuel').fill(current)
+    await page.getByRole('textbox', { name: 'Nouveau mot de passe' }).fill('nouveau-secret')
+    await page.getByLabel('Confirmer le mot de passe').fill('nouveau-secret')
+    await page.getByRole('button', { name: 'Changer le mot de passe' }).click()
+    if (current === 'mauvais') {
+      await expect(page.getByText('Mot de passe actuel incorrect.')).toBeVisible()
+      expect(updates).toEqual([])
+    }
+  }
+  await expect(page.getByText(/Mot de passe modifié/)).toBeVisible()
+  expect(updates).toEqual(['nouveau-secret'])
+  expect(scopes).toEqual(['others'])
+  await expect(page.getByText('Espace privé', { exact: true })).toBeVisible()
+})
+
+test('un lien expiré explique comment en obtenir un nouveau', async ({ page }) => {
+  await server(page, false)
+  await page.goto('/#error=access_denied&error_code=otp_expired&error_description=expired')
+  await expect(page.getByText(/Ce lien a expiré/)).toBeVisible()
+  await page.getByRole('button', { name: 'Mot de passe oublié ?' }).click()
+  await expect(page.getByRole('button', { name: 'Recevoir un lien' })).toBeVisible()
+})

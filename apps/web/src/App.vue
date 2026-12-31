@@ -1,15 +1,27 @@
 <script setup lang="ts">
-import { onUnmounted, ref, shallowRef } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import type { User } from '@supabase/supabase-js'
-import { supabase } from './supabase'
+import { failedLink, recoveryLink, supabase } from './supabase'
 import Gallery from './Gallery.vue'
 
 const user = shallowRef<User | null>(null)
 const ready = ref(!supabase)
 const dialog = ref<HTMLDialogElement>()
-const signup = ref(false)
+type Mode = 'login' | 'signup' | 'forgot' | 'profile' | 'password' | 'recovery'
+const mode = ref<Mode>('login')
+const titles: Record<Mode, string> = {
+  login: 'Connexion', signup: 'Créer un compte', forgot: 'Mot de passe oublié',
+  profile: 'Mon profil', password: 'Changer mon mot de passe', recovery: 'Nouveau mot de passe',
+}
+const actions: Record<Mode, string> = {
+  login: 'Connexion', signup: 'Créer mon compte', forgot: 'Recevoir un lien',
+  profile: 'Enregistrer', password: 'Changer le mot de passe', recovery: 'Enregistrer le mot de passe',
+}
+const choosing = computed(() => ['signup', 'password', 'recovery'].includes(mode.value))
 const email = ref('')
 const password = ref('')
+const current = ref('')
+const confirmation = ref('')
 const name = ref('')
 const message = ref('')
 const busy = ref(false)
@@ -20,56 +32,112 @@ const steps = [
   ['Visualisez', 'Obtenez une image de votre futur intérieur.'],
 ]
 
-const subscription = supabase?.auth.onAuthStateChange((_, session) => {
+const subscription = supabase?.auth.onAuthStateChange((event, session) => {
   if (session?.user.id !== user.value?.id) {
     dialog.value?.close()
     message.value = ''
-    password.value = ''
+    clearPasswords()
   }
   user.value = session?.user ?? null
   ready.value = true
+  if (event === 'PASSWORD_RECOVERY' && recoveryLink) void nextTick(() => {
+    show('recovery')
+    dialog.value?.showModal()
+  })
+})
+onMounted(() => {
+  if (!failedLink) return
+  show('login')
+  message.value = 'Ce lien a expiré ou a déjà été utilisé. Connectez-vous ou demandez un nouveau lien avec « Mot de passe oublié ? ».'
+  dialog.value?.showModal()
 })
 onUnmounted(() => subscription?.data.subscription.unsubscribe())
 
+function clearPasswords() {
+  password.value = current.value = confirmation.value = ''
+}
+
+function show(next: Mode) {
+  mode.value = next
+  message.value = ''
+  clearPasswords()
+}
+
 function openAccount(start = false) {
   starting.value = start
-  signup.value = start
-  email.value = ''
+  show(user.value ? 'profile' : start ? 'signup' : 'login')
+  email.value = user.value?.email ?? ''
   name.value = user.value?.user_metadata.display_name ?? ''
-  message.value = ''
   dialog.value?.showModal()
+}
+
+const failures: Record<Mode, string> = {
+  login: 'Connexion impossible. Vérifiez vos identifiants et la confirmation de votre adresse.',
+  signup: 'Inscription impossible. Vérifiez les champs ou réessayez plus tard.',
+  forgot: 'Envoi impossible. Patientez quelques minutes avant de réessayer.',
+  profile: 'Profil non enregistré.',
+  password: 'Mot de passe non modifié. Réessayez plus tard.',
+  recovery: 'Mot de passe non modifié. Demandez un nouveau lien.',
+}
+const reasons: Record<string, string> = {
+  same_password: 'Choisissez un mot de passe différent de l’ancien.',
+  weak_password: 'Mot de passe trop simple. Choisissez-en un plus long ou plus varié.',
 }
 
 async function submit() {
   if (!supabase || busy.value) return
-  busy.value = true
   message.value = ''
+  if (['password', 'recovery'].includes(mode.value) && password.value !== confirmation.value) {
+    message.value = 'Les deux mots de passe sont différents.'
+    return
+  }
+  busy.value = true
   try {
     const data = { display_name: name.value.trim() }
     const credentials = { email: email.value.trim(), password: password.value }
-    if (user.value) {
+    if (mode.value === 'profile') {
       const { error } = await supabase.auth.updateUser({ data })
       if (error) throw error
       message.value = 'Profil enregistré.'
-    } else if (signup.value) {
+    } else if (mode.value === 'signup') {
       const { error, data: result } = await supabase.auth.signUp({
         ...credentials, options: { data, emailRedirectTo: location.origin },
       })
       if (error) throw error
       if (!result.session) {
-        signup.value = false
+        show('login')
         message.value = 'Consultez votre messagerie pour confirmer votre inscription, puis connectez-vous.'
       }
-    } else {
+    } else if (mode.value === 'forgot') {
+      const { error } = await supabase.auth.resetPasswordForEmail(credentials.email, { redirectTo: location.origin })
+      if (error) throw error
+      message.value = 'Si un compte existe pour cette adresse, un lien vient d’être envoyé. Pensez à vérifier les courriers indésirables.'
+    } else if (mode.value === 'login') {
       const { error } = await supabase.auth.signInWithPassword(credentials)
       if (error) throw error
+    } else {
+      if (mode.value === 'password') {
+        const { error } = await supabase.auth.signInWithPassword({ email: user.value!.email!, password: current.value })
+        if (error?.code === 'invalid_credentials') {
+          message.value = 'Mot de passe actuel incorrect.'
+          return
+        }
+        if (error) throw error
+      }
+      const { error } = await supabase.auth.updateUser({ password: password.value })
+      if (error) throw error
+      const { error: remaining } = await supabase.auth.signOut({ scope: 'others' })
+      show('profile')
+      name.value = user.value?.user_metadata.display_name ?? ''
+      message.value = remaining
+        ? 'Mot de passe modifié. Vos autres appareils sont peut-être encore connectés.'
+        : 'Mot de passe modifié. Vos autres appareils devront se reconnecter.'
     }
-  } catch {
-    message.value = user.value ? 'Profil non enregistré.' : signup.value
-      ? 'Inscription impossible. Vérifiez les champs ou réessayez plus tard.'
-      : 'Connexion impossible. Vérifiez vos identifiants et la confirmation de votre adresse.'
+  } catch (error) {
+    const code = (error as { code?: string }).code ?? ''
+    message.value = reasons[code] ?? failures[mode.value]
   } finally {
-    password.value = ''
+    clearPasswords()
     busy.value = false
   }
 }
@@ -122,29 +190,45 @@ async function logout() {
       </li>
     </ol>
   </main>
-  <dialog ref="dialog" aria-labelledby="account-title" @close="password = ''" @cancel="busy && $event.preventDefault()">
+  <dialog ref="dialog" aria-labelledby="account-title" @close="clearPasswords()" @cancel="busy && $event.preventDefault()">
     <form class="grid gap-5 p-6 sm:p-9" @submit.prevent="submit">
-      <h2 id="account-title">{{ user ? 'Mon profil' : signup ? 'Créer un compte' : 'Connexion' }}</h2>
+      <h2 id="account-title">{{ titles[mode] }}</h2>
       <p v-if="user" class="wrap-anywhere">{{ user.email }}</p>
-      <p v-else class="text-sm text-muted">Vos projets, photos et plans sont enregistrés dans votre espace privé.</p>
-      <label v-if="user || signup">Nom affiché
+      <p v-else class="text-sm text-muted">{{ mode === 'forgot'
+        ? 'Indiquez votre adresse : vous recevrez un lien pour choisir un nouveau mot de passe.'
+        : 'Vos projets, photos et plans sont enregistrés dans votre espace privé.' }}</p>
+      <label v-if="mode === 'profile' || mode === 'signup'">Nom affiché
         <input v-model="name" maxlength="60" autocomplete="nickname">
       </label>
-      <template v-if="!user">
-        <label>Adresse e-mail
-          <input v-model="email" type="email" required autocomplete="email">
+      <label v-if="!user">Adresse e-mail
+        <input v-model="email" type="email" required autocomplete="email">
+      </label>
+      <label v-if="mode === 'password'">Mot de passe actuel
+        <input v-model="current" type="password" required autocomplete="current-password">
+      </label>
+      <label v-if="mode === 'login'">Mot de passe
+        <input v-model="password" type="password" required autocomplete="current-password">
+      </label>
+      <template v-if="choosing">
+        <label>{{ mode === 'signup' ? 'Mot de passe' : 'Nouveau mot de passe' }}
+          <input v-model="password" type="password" required minlength="8" autocomplete="new-password">
         </label>
-        <label>Mot de passe
-          <input v-model="password" type="password" required :minlength="signup ? 8 : 1"
-            :autocomplete="signup ? 'new-password' : 'current-password'">
+        <small>8 caractères minimum.</small>
+        <label v-if="mode !== 'signup'">Confirmer le mot de passe
+          <input v-model="confirmation" type="password" required autocomplete="new-password">
         </label>
-        <small v-if="signup">8 caractères minimum.</small>
       </template>
       <p role="status">{{ message }}</p>
-      <button class="primary" :disabled="busy">{{ user ? 'Enregistrer' : signup ? 'Créer mon compte' : 'Connexion' }}</button>
-      <button v-if="user" type="button" :disabled="busy" @click="logout">Se déconnecter</button>
-      <button v-else type="button" :disabled="busy" @click="signup = !signup; message = ''; password = ''">
-        {{ signup ? 'Déjà inscrit ? Se connecter' : 'Créer un compte' }}
+      <button class="primary" :disabled="busy">{{ actions[mode] }}</button>
+      <button v-if="mode === 'login' || mode === 'password'" type="button" class="text-sm underline underline-offset-4"
+        :disabled="busy" @click="show('forgot')">Mot de passe oublié ?</button>
+      <template v-if="mode === 'profile'">
+        <button type="button" :disabled="busy" @click="show('password')">Changer mon mot de passe</button>
+        <button type="button" :disabled="busy" @click="logout">Se déconnecter</button>
+      </template>
+      <button v-else-if="user && mode !== 'recovery'" type="button" :disabled="busy" @click="show('profile')">Retour au profil</button>
+      <button v-else-if="!user" type="button" :disabled="busy" @click="show(mode === 'login' ? 'signup' : 'login')">
+        {{ mode === 'login' ? 'Créer un compte' : mode === 'signup' ? 'Déjà inscrit ? Se connecter' : 'Retour à la connexion' }}
       </button>
       <button type="button" :disabled="busy" @click="dialog?.close()">Fermer</button>
     </form>
