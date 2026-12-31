@@ -1,11 +1,6 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.121.0'
 
 const model = '@cf/black-forest-labs/flux-2-klein-4b'
-const styles: Record<string,string> = {
-  linen: 'Light Scandinavian oak, ivory linen, matte finishes, soft daylight',
-  garden: 'Botanical interior, sage green and natural fibres, leafy accents, diffuse light',
-  clay: 'Mediterranean terracotta, textured plaster, warm bronze and sunset light',
-}
 const cors = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, apikey, content-type, x-client-info',
@@ -57,7 +52,7 @@ Deno.serve(async req => {
   const revision = Number(body?.get('revision'))
   const brief = Number(body?.get('brief'))
   const image = body?.get('image')
-  if (!uuid.test(id) || !uuid.test(photo) || !Object.hasOwn(styles,style) || body?.get('consent') !== 'yes' ||
+  if (!uuid.test(id) || !uuid.test(photo) || style !== 'scene' || body?.get('consent') !== 'yes' ||
       !Number.isSafeInteger(revision) || !Number.isSafeInteger(brief) ||
       !(image instanceof File) || image.type !== 'image/png' || image.size < 32 || image.size > 1100000) return reply('input',400)
   const header = new DataView(await image.slice(0,24).arrayBuffer())
@@ -73,15 +68,19 @@ Deno.serve(async req => {
   if (s.confirmed !== true || !Array.isArray(s.items) || s.items.length > 60 ||
       ![s.width,s.depth,s.height].every(v => Number.isFinite(v) && v > 0 && v <= 30) ||
       !Number.isFinite(s.budget) || s.budget < 0) return reply('scene',422)
-  const layout = s.items.map((i: Record<string,unknown>) => [i?.kind,i?.x,i?.z,i?.width,i?.depth,i?.height,i?.turn])
-  const prompt = `Photorealistic interior redesign of image 0. Keep camera angle, walls, doors, windows and proportions. No text or people. ${styles[style]}. Room: ${project.room}, ${s.width} x ${s.depth} x ${s.height} m. Budget EUR ${s.budget}. Respect this furniture layout [kind,x,z,width,depth,height,quarter turns] in metres from back left: ${JSON.stringify(layout)}. Design preferences: ${project.notes}`
-  if (prompt.length > 4000) return reply('input',400)
+  const d = s.direction
+  if (d && ![d.name,d.description,d.prompt].every(v => typeof v === 'string')) return reply('scene',422)
+  const layout = s.items.map((i: Record<string,unknown>) => [i?.kind,i?.x,i?.z,i?.width,i?.depth,i?.height,i?.turn,i?.color])
+  const base = `Photorealistic redesign of image 0. Keep camera, walls, doors, windows and proportions. No text or people. ${project.room} ${s.width}x${s.depth}x${s.height}m, EUR ${s.budget}. Walls ${s.wall}, floor ${s.floor}. Furniture [type,x,z,w,d,h,quarter turns,color] in metres from back left: ${JSON.stringify(layout)}. This layout overrides all styling suggestions. `
+  const look = d ? `${d.name}: ${d.description}. Brief: ${d.prompt}` : project.notes
+  if (base.length > 3400) return reply('input',400)
+  const prompt = base + String(look || '').slice(0,4000-base.length)
   const scale = 1024 / Math.max(w,h)
   const width = Math.max(256,32*Math.round(w*scale/32)), height = Math.max(256,32*Math.round(h*scale/32))
   const db = createClient(url, env('SUPABASE_SERVICE_ROLE_KEY'))
   const { data: job, error } = await db.from('ai_renders').insert({
     project_id:id, revision, brief_revision:brief, photo, style, model,
-    parameters:{width,height,input_width:w,input_height:h,steps:4,prompt_version:1},
+    parameters:{width,height,input_width:w,input_height:h,steps:4,prompt_version:2,direction:d?.name ?? null},
     estimated_neurons:104.2 + 21.48*w*h/1048576,
   }).select('id').single()
   if (error || !job) {

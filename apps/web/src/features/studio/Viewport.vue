@@ -4,7 +4,7 @@ import * as T from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { catalog, conflict, validScene, type Scene } from './scene'
 
-const props = defineProps<{ scene: Scene, selected?: string }>()
+const props = defineProps<{ scene: Scene, selected?: string, preview?: boolean, interactive?: boolean }>()
 const emit = defineEmits<{ select: [id: string] }>()
 const host = ref<HTMLDivElement>()
 const failed = ref(false)
@@ -26,6 +26,18 @@ function reset() {
   const scale = Math.max(width, depth, height) / Math.min(1, camera.aspect)
   orbit.target.set(width/2, height/3, depth/2)
   camera.position.copy(orbit.target).addScaledVector(new T.Vector3(.95, 1.1, 1.37), scale)
+  if (props.preview) {
+    camera.lookAt(orbit.target)
+    const inverse = camera.quaternion.clone().invert()
+    const tan = Math.tan(T.MathUtils.degToRad(camera.fov / 2))
+    let distance = 0
+    // Fit the room corners in both portrait and landscape previews.
+    for (const x of [0,width]) for (const y of [0,height]) for (const z of [0,depth]) {
+      const p = new T.Vector3(x,y,z).sub(orbit.target).applyQuaternion(inverse)
+      distance = Math.max(distance, p.z + Math.max(Math.abs(p.x)/camera.aspect, Math.abs(p.y)) / tan)
+    }
+    camera.position.sub(orbit.target).setLength(distance*1.04).add(orbit.target)
+  }
   orbit.update()
   render()
 }
@@ -45,6 +57,8 @@ function refresh() {
   clear()
   function box(group: T.Group, w: number, h: number, d: number, x: number, y: number, z: number, color: string) {
     const mesh = new T.Mesh(new T.BoxGeometry(w,h,d), new T.MeshStandardMaterial({ color }))
+    mesh.receiveShadow = true
+    mesh.castShadow = group !== model
     mesh.position.set(x,y,z)
     group.add(mesh)
   }
@@ -68,6 +82,11 @@ function refresh() {
       for (const a of [-1,1]) for (const b of [-1,1])
         box(group,w*.055,level-thick,d*.09,a*w*.43,(level-thick)/2,b*d*.41,'#503c31')
       if (seat) box(group,w,h-level,d*.14,0,(h+level)/2,-d*.43,tint)
+      if (kind === 'bed') {
+        box(group,w*.97,h*.12,d*.84,0,level+h*.06,d*.07,'#f5efe4')
+        box(group,w*.98,h*.06,d*.57,0,level+h*.15,d*.205,tint)
+        for (const a of [-1,1]) box(group,w*.4,h*.1,d*.18,a*w*.23,level+h*.17,-d*.23,'#fffaf0')
+      }
       if (kind === 'sofa') for (const a of [-1,1])
         box(group,w*.09,h*.25,d*.86,a*w*.455,level+h*.125,d*.07,tint)
     } else if (kind === 'shelf') {
@@ -154,9 +173,20 @@ onMounted(() => {
     return
   }
   renderer.setClearColor('#eae8df')
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
+  renderer.setPixelRatio(Math.min(devicePixelRatio, props.preview ? 1.5 : 2))
+  if (props.preview) {
+    renderer.shadowMap.enabled = true
+    renderer.shadowMap.type = T.PCFShadowMap
+    sun.castShadow = true
+    const extent = Math.max(props.scene.width,props.scene.depth,props.scene.height)
+    Object.assign(sun.shadow.camera, {left:-extent*2,right:extent*2,top:extent*2,bottom:-extent*2,far:extent*6})
+    sun.shadow.camera.updateProjectionMatrix()
+    sun.shadow.normalBias = .015
+    sun.position.set(extent,extent*2,extent*1.5)
+  }
   host.value!.append(renderer.domElement)
   orbit = new OrbitControls(camera, renderer.domElement)
+  orbit.enabled = !props.preview || !!props.interactive
   orbit.maxPolarAngle = Math.PI/2 - .01
   orbit.addEventListener('change', render)
   resize = new ResizeObserver(([entry]) => {
@@ -167,6 +197,9 @@ onMounted(() => {
     camera.aspect = width/height
     camera.updateProjectionMatrix()
     reset()
+  })
+  watch(() => props.interactive, value => {
+    if (orbit && props.preview) orbit.enabled = !!value
   })
   resize.observe(host.value!)
   refresh()
@@ -180,12 +213,16 @@ onUnmounted(() => {
   resize?.disconnect()
   orbit?.dispose()
   clear()
+  sun.shadow.dispose()
   renderer?.dispose()
+  if (props.preview) renderer?.forceContextLoss()
 })
 </script>
 
 <template>
-  <div ref="host" class="h-[46vh] min-h-72 overflow-hidden rounded-xl bg-[#eae8df] lg:h-[62vh]" @click="pick">
+  <div ref="host" class="overflow-hidden rounded-xl bg-[#eae8df]"
+    :class="preview ? ['h-full', { 'pointer-events-none': !interactive }] : 'h-[46vh] min-h-72 lg:h-[62vh]'"
+    @click="!preview && pick($event)">
     <p v-if="failed" role="alert" class="p-6">WebGL indisponible. Activez l’accélération graphique pour afficher la pièce.</p>
   </div>
   <p v-if="pngError" role="alert" class="text-red-900">Impossible d’exporter la vue en PNG.</p>

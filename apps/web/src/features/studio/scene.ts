@@ -24,6 +24,7 @@ export interface Furniture {
 }
 export interface Scene {
   schema: 1
+  direction?: { name: string, description: string, prompt: string, photo?: string }
   width: number
   depth: number
   height: number
@@ -46,6 +47,9 @@ const dimension = (v: number) => Number.isFinite(v) && v >= .1 && v <= 30
 const color = (v: string) => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v)
 export function validScene(scene: Scene) {
   return scene && scene.schema === 1 && typeof scene.confirmed === 'boolean' &&
+    (scene.direction === undefined || (scene.direction != null &&
+      [scene.direction.name, scene.direction.description, scene.direction.prompt].every(v => typeof v === 'string') &&
+      (scene.direction.photo === undefined || typeof scene.direction.photo === 'string'))) &&
     [scene.width, scene.depth, scene.height].every(dimension) &&
     color(scene.wall) && color(scene.floor) && Number.isFinite(scene.budget) && scene.budget >= 0 &&
     Array.isArray(scene.items) && scene.items.length <= 60 && scene.items.every(i =>
@@ -102,27 +106,4 @@ export function place(scene: Scene, kind: Kind, existing = false, turn = 0, tint
     item.z = Math.round((z + d/2) * 1000) / 1000
     if (!conflict(scene, item)) return item
   }
-}
-
-const styles = [
-  ['Lin naturel', '#f1ecdf', '#d6ba95', '#ac8765', 'Bois clair, tons chauds et mobilier le long du mur du fond.'],
-  ['Jardin intérieur', '#ccd8c9', '#b79a74', '#496859', 'Verts sourds, orientation latérale et touche végétale.'],
-  ['Terre cuite', '#efdbce', '#a58168', '#a85536', 'Accents argile et mobilier orienté vers le fond.'],
-] as const
-
-export function proposals(scene: Scene, room: string) {
-  const main: Kind = room === 'Chambre' ? 'bed' : room === 'Bureau' ? 'desk'
-    : room === 'Salle à manger' || room === 'Cuisine' ? 'diningtable' : 'sofa'
-  return styles.map(([name, wall, floor, tint, description], turn) => {
-    const next: Scene = { ...scene, wall, floor, items: scene.items.map(i => ({ ...i })) }
-    const skipped: string[] = []
-    const additions: Kind[] = [main, turn === 1 ? 'pottedplant' : turn === 2 ? 'shelf' : 'chair']
-    for (const kind of additions) {
-      if (next.items.some(i => i.kind === kind)) continue
-      const item = place(next, kind, false, turn, tint)
-      if (item && price(next) + catalog[kind][4] <= scene.budget) next.items.push(item)
-      else skipped.push(catalog[kind][0])
-    }
-    return { name, description, scene: next, skipped }
-  })
 }

@@ -4,8 +4,9 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Project } from '../projects/projects'
 import { normalize } from './normalize'
 
+const localAnalysis = import.meta.env.DEV
 const props = defineProps<{ project: Project, client: SupabaseClient }>()
-defineEmits<{ close: [], analyze: [path: string] }>()
+defineEmits<{ close: [], analyze: [path: string], plan: [path: string] }>()
 const bucket = props.client.storage.from('room-photos')
 const dialog = ref<HTMLDialogElement>()
 const photos = ref<{ path: string, src: string }[]>([])
@@ -117,7 +118,8 @@ onUnmounted(() => {
       <figure v-for="(photo, index) in photos" :key="photo.path">
         <img class="aspect-video w-full rounded-lg bg-black/5 object-contain" :src="photo.src" :alt="`Vue ${offset + index + 1} de ${project.title}`">
         <div v-if="!project.archived" class="mt-2 flex flex-wrap justify-between gap-2">
-          <button :disabled="busy" class="primary" @click="$emit('analyze', photo.path)">Analyser en local</button>
+          <button :disabled="busy" class="primary w-full" @click="$emit('plan', photo.path)">Imaginer cette pièce ↗</button>
+          <button v-if="localAnalysis" :disabled="busy" class="text-sm underline" @click="$emit('analyze', photo.path)">Analyser en local</button>
           <button :disabled="busy" class="text-sm underline" @click="remove(photo.path)">Supprimer</button>
         </div>
       </figure>

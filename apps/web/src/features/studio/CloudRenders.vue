@@ -2,17 +2,17 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Project } from '../projects/projects'
+import type { Scene } from './scene'
 
 const props = defineProps<{
   client: SupabaseClient
   project: Project
   revision: number
   blocked: boolean
+  direction?: Scene['direction']
 }>()
 const emit = defineEmits<{ generating: [value: boolean] }>()
-const styles = { linen: 'Lin naturel', garden: 'Jardin intérieur', clay: 'Terre cuite' }
-type Style = keyof typeof styles
-type Render = { id: string, style: Style, state: 'running' | 'failed' | 'ready', failure: string | null, src?: string }
+type Render = { id: string, style: string, state: 'running' | 'failed' | 'ready', failure: string | null, src?: string }
 const errors: Record<string,string> = {
   auth: 'Reconnectez-vous pour continuer.',
   quota: 'Quota atteint. Réessayez plus tard.',
@@ -30,22 +30,25 @@ const expanded = defineModel<boolean>('expanded', { required: true })
 const referencePath = defineModel<string>('referencePath')
 const consent = ref(false)
 const loading = ref(false)
-const active = ref<Style>()
+const active = ref(false)
 const error = ref('')
 const files = ref<string[]>([])
 const photo = ref('')
 const preview = ref('')
-const renders = ref<Partial<Record<Style,Render>>>({})
+const renders = ref<Render[]>([])
+const current = ref(0)
+const split = ref(45)
+const images = computed(() => renders.value.filter(r => r.src))
+const selected = computed(() => images.value[current.value])
+const running = computed(() => active.value || renders.value.some(r => r.state === 'running' && r.style === 'scene'))
+const failed = computed(() => renders.value.find(r => r.style === 'scene')?.state === 'failed')
 const canRun = computed(() => !props.blocked && !props.project.archived && !!props.revision &&
-  !!preview.value && consent.value && !loading.value && !active.value)
-const pending = computed(() => (Object.keys(styles) as Style[]).filter(style => !renders.value[style]))
+  !!preview.value && consent.value && !loading.value && !running.value)
 const needsSave = computed(() => props.blocked || !props.revision)
-const hasActions = computed(() => !props.project.archived && (pending.value.length > 0 ||
-  Object.values(renders.value).some(row => row?.state === 'failed')))
 let disposed = false
 
-watch(expanded, open => {
-  if (open && !preview.value) void load(true)
+watch([expanded, () => props.revision], ([open], previous) => {
+  if (open && (!preview.value || previous?.[1] !== props.revision)) void load(true)
 }, { immediate: true })
 watch(needsSave, value => {
   if (value) consent.value = false
@@ -54,8 +57,9 @@ watch(needsSave, value => {
 function clear() {
   if (preview.value) URL.revokeObjectURL(preview.value)
   preview.value = ''
-  for (const row of Object.values(renders.value)) if (row?.src) URL.revokeObjectURL(row.src)
-  renders.value = {}
+  for (const row of renders.value) if (row.src) URL.revokeObjectURL(row.src)
+  renders.value = []
+  current.value = 0
 }
 onUnmounted(() => {
   disposed = true
@@ -68,20 +72,23 @@ async function results() {
     .eq('revision',props.revision).eq('brief_revision',props.project.revision!)
     .eq('photo',photo.value).order('created_at',{ascending:false}).returns<Render[]>()
   if (failure) throw failure
-  const seen = new Set<Style>()
+  if (disposed) return
+  const previous = new Map(renders.value.map(row => [row.id,row.src]))
+  renders.value = data
+  current.value = 0
   for (const row of data) {
-    if (disposed || seen.has(row.style)) continue
-    seen.add(row.style)
-    const previous = renders.value[row.style]
+    row.src = previous.get(row.id)
+    previous.delete(row.id)
+  }
+  for (const src of previous.values()) if (src) URL.revokeObjectURL(src)
+  for (const row of renders.value) {
     if (row.state === 'ready') {
-      if (previous?.id === row.id && previous.src) continue
+      if (row.src) continue
       const result = await props.client.storage.from('ai-renders').download(`${props.project.id}/${row.id}`)
       if (disposed) return
       if (result.error) throw result.error
       row.src = URL.createObjectURL(result.data)
     }
-    if (previous?.src) URL.revokeObjectURL(previous.src)
-    renders.value[row.style] = row
   }
 }
 
@@ -134,51 +141,54 @@ async function reference() {
   return new Promise<Blob>((resolve,reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(), 'image/png'))
 }
 
-async function generate(slots: Style[]) {
-  if (!canRun.value || !slots.length) return
+async function generate() {
+  if (!canRun.value) return
   emit('generating',true)
-  active.value = slots[0]
+  active.value = true
   error.value = ''
   try {
     const image = await reference()
-    for (const style of slots) {
-      if (disposed || props.blocked) break
-      active.value = style
-      const body = new FormData()
-      body.set('project',props.project.id)
-      body.set('revision',String(props.revision))
-      body.set('brief',String(props.project.revision))
-      body.set('photo',photo.value)
-      body.set('style',style)
-      body.set('consent','yes')
-      body.set('image',image,'room.png')
-      const response = await props.client.functions.invoke('room-render',{body})
-      if (disposed) return
-      const result = response.error ? await response.error.context?.json?.().catch(() => null) : response.data
-      await results()
-      if (result?.code !== 'ready') {
-        error.value = errors[result?.code] ?? errors.unknown!
-        break
-      }
-    }
+    if (disposed || props.blocked) return
+    const body = new FormData()
+    body.set('project',props.project.id)
+    body.set('revision',String(props.revision))
+    body.set('brief',String(props.project.revision))
+    body.set('photo',photo.value)
+    body.set('style','scene')
+    body.set('consent','yes')
+    body.set('image',image,'room.png')
+    const response = await props.client.functions.invoke('room-render',{body})
+    if (disposed) return
+    const result = response.error ? await response.error.context?.json?.().catch(() => null) : response.data
+    await results()
+    if (result?.code !== 'ready') error.value = errors[result?.code] ?? errors.unknown!
   } catch {
     error.value = errors.unknown!
   } finally {
     consent.value = false
-    active.value = undefined
+    active.value = false
     emit('generating',false)
   }
 }
 </script>
 
 <template>
-  <section class="card my-4 p-5">
+  <section class="card my-4 min-w-0 scroll-mt-3 p-4 sm:p-6">
     <button class="flex w-full items-center justify-between text-left" :aria-expanded="expanded"
       @click="expanded = !expanded">
       <span class="heading">Propositions IA</span>
       <span class="text-sm">{{ expanded ? 'Fermer' : 'En ligne · FLUX.2' }} {{ expanded ? '−' : '+' }}</span>
     </button>
-    <div v-if="expanded" class="mt-3 grid gap-4">
+    <div v-if="expanded" class="mt-3 grid grid-cols-1 gap-4">
+      <div class="rounded-2xl bg-ink p-5 text-white wrap-anywhere">
+        <p class="eyebrow text-[#d9ceab]">03 · Rendu photo / FLUX.2</p>
+        <h3 class="my-2 font-display text-3xl">{{ direction?.name || project.title }}</h3>
+        <p class="text-sm">{{ direction?.description || project.notes || 'Le rendu suivra les couleurs et le mobilier de votre scène.' }}</p>
+        <details v-if="direction" class="mt-3 text-sm">
+          <summary class="cursor-pointer">Votre demande</summary>
+          <p class="mt-2">{{ direction.prompt }}</p>
+        </details>
+      </div>
       <slot v-if="needsSave && !project.archived" />
       <p v-if="revision" class="text-sm text-muted">Rendus de la scène V{{ revision }} et du projet V{{ project.revision }}. Les images sont indicatives : vérifiez les ouvertures et le mobilier dans la vue 3D.</p>
       <div class="flex flex-wrap items-center gap-4">
@@ -187,36 +197,47 @@ async function generate(slots: Style[]) {
             <option v-for="(file,index) in files" :key="file" :value="file">Vue {{ index+1 }}</option>
           </select>
         </label>
-        <img v-if="preview" :src="preview" class="max-h-44 max-w-full rounded-lg" alt="Photo de référence">
+        <img v-if="preview && !selected" :src="preview" class="max-h-64 w-full rounded-xl bg-paper object-contain sm:w-auto" alt="Photo de référence">
         <button class="underline" :disabled="loading || !!active" @click="load(true)">Actualiser les résultats</button>
       </div>
       <p v-if="!loading && !files.length && !error">Ajoutez une photo depuis Mes projets → Photos.</p>
-      <template v-if="preview && hasActions">
+      <div v-if="revision && selected && preview" class="grid min-w-0 gap-3">
+        <div class="relative overflow-hidden rounded-2xl bg-paper focus-within:ring-2 focus-within:ring-ink">
+          <img :src="selected.src" class="max-h-[60vh] w-full object-contain" alt="Rendu FLUX">
+          <img :src="preview" class="absolute inset-0 size-full object-contain" :style="{clipPath:`inset(0 ${100-split}% 0 0)`}" alt="Photo de référence">
+          <div class="pointer-events-none absolute inset-y-0 border-l-2 border-white shadow" :style="{left:`${split}%`}">
+            <span v-if="split > 0 && split < 100" class="absolute top-1/2 grid size-10 -translate-1/2 place-items-center rounded-full bg-white text-xl text-ink shadow-lg">↔</span>
+          </div>
+          <input v-model.number="split" type="range" min="0" max="100" aria-label="Comparer avant et après"
+            class="absolute inset-0 m-0 size-full cursor-ew-resize touch-pan-y opacity-0">
+          <div class="pointer-events-none absolute inset-x-3 top-3 flex justify-between text-xs text-white">
+            <span class="rounded-full bg-black/60 px-3 py-1">Avant</span><span class="rounded-full bg-black/60 px-3 py-1">Après</span>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-sm">
+          <button class="underline" @click="split = split === 0 ? 100 : 0">{{ split === 0 ? 'Voir l’original' : 'Voir le rendu' }}</button>
+          <span>Glissez pour comparer</span>
+          <a :href="selected.src" target="_blank" rel="noopener" class="underline">Agrandir ↗</a>
+        </div>
+        <div v-if="images.length > 1" class="flex gap-2 overflow-x-auto py-1">
+          <button v-for="(image,index) in images" :key="image.id" :aria-pressed="current === index"
+            class="shrink-0 rounded-xl border-2 border-transparent p-1 aria-pressed:border-ink" @click="current = index; split = 0">
+            <img :src="image.src" class="h-14 w-20 rounded-lg object-cover" :alt="`Rendu ${images.length-index}`">
+          </button>
+        </div>
+      </div>
+      <template v-if="preview && !project.archived">
         <label v-if="!needsSave" class="flex items-start gap-3">
           <input v-model="consent" type="checkbox" class="mt-1 size-5 shrink-0" :disabled="!!active">
-          J’autorise l’envoi à Cloudflare de la photo réduite, des notes, du type de pièce, du budget, des dimensions et des positions du mobilier pour ces rendus.
+          J’autorise l’envoi à Cloudflare de la photo réduite, de la demande et de la piste choisie ou des notes, du type de pièce, du budget, des dimensions, des couleurs et des positions du mobilier.
         </label>
-        <button v-if="pending.length" class="primary justify-self-start" :disabled="!canRun" @click="generate(pending)">
-          Générer {{ pending.length }} {{ pending.length === 1 ? 'image' : 'images' }}
+        <button class="primary sm:justify-self-start" :disabled="!canRun" @click="generate">
+          {{ running ? 'Création en cours…' : failed ? 'Réessayer le rendu' : selected ? 'Générer une autre image' : 'Générer le rendu photo' }}
         </button>
         <p class="text-sm text-muted">Environ 109 neurones par essai. Limite SPATIA : 24 essais par jour, tous comptes confondus.</p>
       </template>
-      <p role="status">{{ loading ? 'Chargement…' : active ? `Création en cours : ${styles[active]}…` : '' }}</p>
+      <p v-if="loading || running" role="status" class="rounded-xl bg-paper p-4 motion-safe:animate-pulse">{{ loading ? 'Chargement…' : active ? 'FLUX compose votre image…' : 'Rendu en cours. Actualisez les résultats dans un instant.' }}</p>
       <p v-if="error" role="alert" class="text-red-900">{{ error }}</p>
-      <div v-if="preview && (revision || !project.archived)" class="grid gap-4 md:grid-cols-3">
-        <article v-for="(name,key) in styles" :key="key" class="grid content-start gap-2">
-          <h3 class="font-display text-xl">{{ name }}</h3>
-          <a v-if="renders[key]?.src" :href="renders[key]?.src" target="_blank" rel="noopener">
-            <img class="w-full rounded-lg" :src="renders[key]?.src" :alt="name">
-          </a>
-          <p v-else-if="active === key || renders[key]?.state === 'running'">En cours…</p>
-          <p v-else-if="renders[key]?.state === 'failed'">{{ errors[renders[key]?.failure ?? ''] ?? errors.unknown }}</p>
-          <button v-if="!project.archived && !renders[key]?.src && renders[key]?.state !== 'running'"
-            class="underline" :disabled="!canRun" @click="generate([key])">
-            {{ renders[key] ? 'Réessayer' : 'Générer' }} · {{ name }}
-          </button>
-        </article>
-      </div>
     </div>
   </section>
 </template>

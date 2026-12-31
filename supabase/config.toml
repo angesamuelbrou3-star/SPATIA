@@ -1,2 +1,5 @@
 [functions.room-render]
 verify_jwt = false
+
+[functions.room-plan]
+verify_jwt = false

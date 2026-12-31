@@ -31,22 +31,83 @@ async function login(page: Page) {
     }
   })
   await page.goto('/')
-  await page.getByRole('button', { name: /Nouveau projet/ }).click()
-  await page.getByLabel('Nom du projet').fill('Projet local')
-  await page.getByRole('button', { name: 'Enregistrer' }).click()
   await page.getByRole('button', { name: 'Se connecter' }).click()
   await page.getByLabel('Adresse e-mail').fill(user.email)
   await page.getByLabel('Mot de passe').fill('test uniquement')
   await page.getByRole('button', { name: 'Connexion' }).click()
-  await expect(page.getByText('Espace privé')).toBeVisible()
+  await expect(page.getByText('Espace privé', { exact: true })).toBeVisible()
   return () => writes
 }
 
-test('sépare les projets locaux du compte et refuse une modification obsolète', async ({ page }) => {
+test('Qwen : dicter, corriger et ouvrir un plan sans modélisation initiale', async ({ page }) => {
+  await page.addInitScript(() => {
+    class Micro {
+      onresult!: (event: unknown) => void
+      onend!: () => void
+      start() {
+        this.onresult({ resultIndex:0, results:[{isFinal:true, 0:{transcript:'un bureau calme'}}] })
+      }
+      stop() { this.onend() }
+    }
+    Object.defineProperty(window,'SpeechRecognition',{value:Micro})
+  })
+  await login(page)
+  await page.route('https://spatia.test/rest/v1/scene_versions**', route => route.fulfill({json:[]}))
+  await page.route('https://spatia.test/rest/v1/design_plans**', route => route.fulfill({json:[]}))
+  await page.route('https://spatia.test/storage/v1/**', route => route.fulfill({json:[]}))
+  let requests = 0
+  await page.route('https://spatia.test/functions/v1/room-plan', route => {
+    const body = route.request().postDataJSON()
+    expect(body.prompt).toBe(requests === 1 ? 'un bureau calme à 200 € en chêne' : 'un bureau calme à 200 €')
+    expect(body.count).toBe([5,1,2][requests])
+    const context = JSON.parse(body.context)
+    if (requests === 1) expect(context.refine.name).toBe('Lecture')
+    if (requests === 2) expect(context.avoid).toEqual(['Lecture'])
+    expect(body.consent).toBe(true)
+    expect(body.image).toBeUndefined()
+    expect(body.audio).toBeUndefined()
+    requests++
+    return route.fulfill({json:{code:'ready',result:{budget:200,plans:['Lecture','Création','Travail','Clarté','Bois'].slice(0,body.count).map(name => ({
+      name, description:'Plan proposé', wall:'#ddeeff',floor:'#cc8855',items:[['desk',.5,.5,0,'#994422']],
+    }))}}})
+  })
+  await page.getByText('Décrire mon projet',{exact:true}).click()
+  const send = page.getByRole('button',{name:/Créer \d plans? avec Qwen/})
+  await page.getByText('Dicter ma demande').click()
+  await expect(page.getByLabel('Votre demande')).toHaveValue('un bureau calme')
+  await page.getByText('Arrêter la dictée').click()
+  await page.getByLabel('Votre demande').fill('un bureau calme à 200 €')
+  await expect(send).toBeDisabled()
+  expect(requests).toBe(0)
+  await page.getByLabel(/J’accepte/).check()
+  await page.getByLabel('Nombre de plans').selectOption('5')
+  await expect(send).toBeDisabled()
+  await page.getByLabel(/J’accepte/).check()
+  await send.click()
+  const apply = page.getByRole('button',{name:'Ouvrir en 3D'})
+  await expect(apply).toHaveCount(5)
+  await page.getByText('Affiner cette piste').first().click()
+  await page.getByLabel('Votre demande').fill('un bureau calme à 200 € en chêne')
+  await page.getByLabel(/J’accepte/).check()
+  await send.click()
+  await expect(apply).toHaveCount(1)
+  await page.getByText('Demander d’autres variantes').click()
+  await page.getByLabel('Nombre de plans').selectOption('2')
+  await page.getByLabel('Votre demande').fill('un bureau calme à 200 €')
+  await page.getByLabel(/J’accepte/).check()
+  await send.click()
+  await expect(apply).toHaveCount(2)
+  await apply.first().click()
+  await expect(page.getByLabel('Budget mobilier')).toHaveValue('200')
+  await expect(page.getByLabel('Objet sélectionné')).toContainText('Bureau')
+  await expect(page.getByLabel('J’ai vérifié les dimensions')).not.toBeChecked()
+  expect(requests).toBe(3)
+})
+
+test('masque les projets après déconnexion et refuse une modification obsolète', async ({ page }) => {
   const writes = await login(page)
   await expect(page.getByRole('article')).toHaveCount(1)
   await page.getByText('Projet distant').click()
-  await expect(page.getByText('Projet local')).toHaveCount(0)
   await page.getByText('Historique du projet').click()
   await expect(page.getByText(/Ancien titre/)).toBeVisible()
   await page.getByLabel('Nom du projet').fill('Conflit')
@@ -55,7 +116,7 @@ test('sépare les projets locaux du compte et refuse une modification obsolète'
   await page.getByRole('button', { name: 'Fermer' }).click()
   await page.getByRole('button', { name: 'Mon profil' }).click()
   await page.getByText('Se déconnecter').click()
-  await expect(page.getByRole('article')).toContainText('Projet local')
+  await expect(page.getByRole('button', { name: 'Commencer un projet' })).toBeVisible()
   await expect(page.getByText('Projet distant')).toHaveCount(0)
   expect(writes()).toBe(1)
 })
@@ -156,10 +217,9 @@ test('studio : contraintes, variantes, persistance et export', async ({ page }) 
   await expect(page.locator('canvas')).toBeVisible()
   await expect(button('Appliquer en 3D')).toHaveCount(0)
   await page.getByLabel('J’ai vérifié les dimensions').check()
-  await expect(button('Appliquer en 3D')).toHaveCount(3)
+  await expect(page.getByText('Trois pistes d’aménagement')).toHaveCount(0)
+  await expect(button('Ouvrir en 3D')).toHaveCount(0)
   await page.getByLabel('Budget mobilier').fill('50')
-  await expect(page.getByText('Jardin intérieur · 35 €')).toBeVisible()
-  await button('Appliquer en 3D').nth(1).click()
   await button('+ Canapé').click()
   await page.getByLabel('Centre X').fill('0')
   await expect(page.getByRole('alert')).toContainText('hors de la pièce')
@@ -177,13 +237,15 @@ test('studio : contraintes, variantes, persistance et export', async ({ page }) 
   expect((await download).suggestedFilename()).toBe('spatia.glb')
 })
 
-test('studio : consentement, quota et reprise sélective des rendus en ligne', async ({ page }) => {
+test('studio : piste Qwen, consentement FLUX, comparaison et reprise après quota', async ({ page }) => {
   await login(page)
   const png = await page.locator('.hero').screenshot()
   const jobs: { id:string, style:string, state:string, failure?:string }[] = []
   await page.route('https://spatia.test/rest/v1/scene_versions**', route => {
     if (route.request().method() === 'POST') {
-      expect(route.request().postDataJSON()).toMatchObject({ revision: 4, scene: { confirmed: true } })
+      expect(route.request().postDataJSON()).toMatchObject({ revision: 4, scene: { confirmed: true,
+        direction:{name:'Bronze',prompt:'Un bureau élégant',description:'Chêne et bronze',photo:'test.webp'},
+        items:[{kind:'desk',color:'#552211'}] } })
       return route.fulfill({status:201,body:''})
     }
     return route.fulfill({json:[{
@@ -195,24 +257,53 @@ test('studio : consentement, quota et reprise sélective des rendus en ligne', a
     route.request().url().includes('/list/') ? route.fulfill({json:[{name:'first.webp'},{name:'test.webp'}]})
       : route.fulfill({body:png, contentType:'image/png'}))
   await page.route('https://spatia.test/rest/v1/ai_renders**', route => route.fulfill({json:jobs}))
+  await page.route('https://spatia.test/rest/v1/design_plans**', route => route.fulfill({json:[]}))
+  await page.route('https://spatia.test/functions/v1/room-plan', route => route.fulfill({json:{
+    result:{budget:null,plans:[{name:'Bronze',description:'Chêne et bronze',floor:'#ccaabb',wall:'#fffddd',items:[['desk',.3,.4,0,'#552211']]}]},
+  }}))
   await page.route('https://spatia.test/functions/v1/room-render', async route => {
     const body = route.request().postDataBuffer()!
     expect(body.includes('room.png')).toBeTruthy()
     const style = body.toString('latin1').match(/name="style"\r\n\r\n(\w+)/)?.[1]
-    expect(style).toBeTruthy()
+    expect(style).toBe('scene')
+    expect(body.toString('latin1')).toContain('name="photo"\r\n\r\ntest')
     const fail = jobs.length === 1
     jobs.unshift({ id:String(jobs.length),style:style!,state:fail ? 'failed' : 'ready',failure:fail ? 'quota' : undefined })
     await route.fulfill({ status:fail ? 429 : 200, json:{ code:fail ? 'quota' : 'ready' } })
   })
-  await page.getByText('Studio 3D', {exact:true}).click()
-  await page.getByText('Propositions IA', {exact:true}).click()
+  await page.getByRole('button',{name:'Photos'}).click()
+  await page.getByText('Imaginer cette pièce').nth(1).click()
+  await page.getByLabel('Votre demande').fill('Un bureau élégant')
+  await expect(page.getByLabel('Photo du projet')).toHaveValue('test.webp')
+  await expect(page.getByAltText('Vue à envoyer à Qwen')).toBeVisible()
+  await page.getByLabel(/J’accepte/).check()
+  await page.getByText('Créer 1 plan avec Qwen').click()
+  const preview = page.getByRole('region',{name:'Aperçu de Bronze'})
+  await preview.scrollIntoViewIfNeeded()
+  const canvas = preview.locator('canvas')
+  await expect(canvas).toBeVisible()
+  await preview.getByText('Explorer en 3D').click()
+  const before = await canvas.screenshot()
+  const box = (await canvas.boundingBox())!
+  await page.mouse.move(box.x+box.width*.35,box.y+box.height*.4)
+  await page.mouse.down()
+  await page.mouse.move(box.x+box.width*.5,box.y+box.height*.4,{steps:5})
+  await page.mouse.up()
+  expect((await canvas.screenshot()).equals(before)).toBe(false)
+  await preview.getByText('Plan 2D').click()
+  await expect(preview.getByRole('img',{name:'Plan de Bronze'})).toBeVisible()
+  await preview.getByRole('button',{name:'3D',exact:true}).click()
+  await expect(canvas).toBeVisible()
+  await page.getByText('Préparer le rendu photo').click()
+  await expect(page.getByRole('heading',{name:'Bronze'})).toBeVisible()
+  await expect(page.getByText(/Lin naturel|Jardin intérieur|Terre cuite/)).toHaveCount(0)
   const consent = page.getByLabel(/J’autorise/)
-  const generate = page.getByRole('button',{name:'Générer 3 images'})
+  const generate = page.getByRole('button',{name:'Générer le rendu photo'})
   await expect(generate).toBeVisible()
   await expect(generate).toBeDisabled()
   await expect(consent).toHaveCount(0)
   const photo = page.getByRole('combobox', {name:'Photo de référence'})
-  await photo.selectOption('test')
+  await expect(photo).toHaveValue('test')
   const save = page.getByRole('button',{name:'Enregistrer la scène pour générer'})
   await expect(save).toBeDisabled()
   await page.getByLabel(/Je confirme les dimensions/).check()
@@ -223,11 +314,19 @@ test('studio : consentement, quota et reprise sélective des rendus en ligne', a
   expect(jobs).toHaveLength(0)
   await consent.check()
   await generate.click()
-  await expect(page.getByRole('alert')).toContainText('Quota atteint')
-  await expect(page.getByAltText('Lin naturel')).toBeVisible()
+  await expect(page.getByAltText('Rendu FLUX')).toBeVisible()
+  await page.getByLabel('Comparer avant et après').press('Home')
+  await expect(page.getByLabel('Comparer avant et après')).toHaveValue('0')
   await expect(consent).not.toBeChecked()
   await consent.check()
-  await page.getByText('Réessayer · Jardin intérieur').click()
-  await expect(page.getByAltText('Jardin intérieur')).toBeVisible()
-  expect(jobs.map(job => job.style)).toEqual(['garden','garden','linen'])
+  await page.getByText('Générer une autre image').click()
+  await expect(page.getByRole('alert')).toContainText('Quota atteint')
+  await expect(page.getByAltText('Rendu FLUX')).toBeVisible()
+  await expect(consent).not.toBeChecked()
+  await consent.check()
+  await page.getByText('Réessayer le rendu').click()
+  await page.getByRole('button',{name:'Rendu 1'}).click()
+  await expect(page.getByRole('button',{name:'Rendu 1'})).toHaveAttribute('aria-pressed','true')
+  expect(jobs.map(job => job.style)).toEqual(['scene','scene','scene'])
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 })

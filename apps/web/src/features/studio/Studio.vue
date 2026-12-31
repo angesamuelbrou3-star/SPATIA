@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Project } from '../projects/projects'
-import { catalog, emptyScene, footprint, issue, place, price, proposals, type Kind, type Scene } from './scene'
+import { catalog, emptyScene, issue, place, price, type Kind, type Scene } from './scene'
 import Viewport from './Viewport.vue'
-import AnalysisPanel from './AnalysisPanel.vue'
 import CloudRenders from './CloudRenders.vue'
+import Planner from './Planner.vue'
 
-const props = defineProps<{ project: Project, path?: string, client: SupabaseClient }>()
+const AnalysisPanel = import.meta.env.DEV ? defineAsyncComponent(() => import('./AnalysisPanel.vue')) : null
+const props = defineProps<{ project: Project, path?: string, client: SupabaseClient, plan?: boolean }>()
+const planning = ref(props.plan)
 const emit = defineEmits<{ close: [] }>()
 const scene = ref(emptyScene())
 const viewport = ref<InstanceType<typeof Viewport>>()
@@ -27,9 +29,8 @@ const disabled = computed(() => !loaded.value || busy.value || generating.value 
 const message = ref('')
 const saved = ref(JSON.stringify(scene.value))
 const dirty = computed(() => saved.value !== JSON.stringify(scene.value))
-const choices = computed(() => !problem.value && scene.value.confirmed && cost.value <= scene.value.budget
-  ? proposals(scene.value, props.project.room) : [])
 const before = ref<Scene>()
+const comparePlans = ref(false)
 
 function leave() {
   return !dirty.value || confirm('Abandonner les modifications non enregistrées ?')
@@ -49,6 +50,7 @@ async function load(version?: number) {
       .maybeSingle<{revision:number, scene:Scene}>()
     if (error || (version && !data) || (data && issue(data.scene))) throw new Error()
     scene.value = data?.scene ?? emptyScene()
+    referencePath.value = props.path ?? scene.value.direction?.photo
     if (!version) {
       revision.value = data?.revision ?? 0
       historyRevision.value = revision.value || 1
@@ -58,6 +60,7 @@ async function load(version?: number) {
     }
     selected.value = ''
     before.value = undefined
+    comparePlans.value = false
     loaded.value = true
   } catch {
     message.value = 'Impossible de charger cette version. Vérifiez la connexion et réessayez.'
@@ -107,11 +110,17 @@ function removeSelected() {
   message.value = `${catalog[removed.kind][0]} retiré de la scène.`
 }
 
-function apply(next: Scene) {
-  before.value = JSON.parse(JSON.stringify(scene.value))
+async function apply(next: Scene, render: boolean) {
+  if (!comparePlans.value) before.value = JSON.parse(JSON.stringify(scene.value))
+  comparePlans.value = false
   scene.value = next
+  referencePath.value = next.direction?.photo || referencePath.value
+  planning.value = false
+  rendersOpen.value = render
   selected.value = ''
   message.value = 'Variante appliquée au brouillon.'
+  await nextTick()
+  document.getElementById(render ? 'renders' : 'editor')?.scrollIntoView({block:'start'})
 }
 onMounted(() => {
   window.addEventListener('beforeunload', guard)
@@ -139,7 +148,20 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
       </template>
     </div>
     <p role="status">{{ busy ? 'Synchronisation…' : message }}</p>
-    <CloudRenders v-if="loaded" :key="revision" :client="client" :project="project" :revision="revision"
+    <template v-if="loaded && !project.archived">
+      <Planner v-if="planning" :project="project" :scene="comparePlans && before ? before : scene" :client="client" :disabled="disabled || !!problem"
+        :initial-photo="plan ? path : undefined"
+        @close="planning = false; comparePlans = false" @pending="generating = $event"
+        @apply="apply" />
+      <div v-else class="flex flex-wrap gap-2">
+        <button class="primary" :disabled="disabled" @click="planning = true">Décrire mon projet</button>
+        <button v-if="before" class="rounded-full border border-line px-4 text-sm" :disabled="disabled"
+          @click="comparePlans = true; planning = true">Essayer une autre piste</button>
+      </div>
+      <p v-if="comparePlans" class="text-sm text-muted">Ouvrez « Mes dernières demandes » pour choisir une autre piste. Elle remplacera ce brouillon à partir de la scène initiale.</p>
+    </template>
+    <CloudRenders v-if="loaded && !planning" id="renders" :key="revision" :client="client" :project="project" :revision="dirty ? 0 : revision"
+      :direction="scene.direction"
       v-model:expanded="rendersOpen" v-model:reference-path="referencePath"
       :blocked="busy || dirty || !scene.confirmed || !!problem || cost > scene.budget"
       @generating="generating = $event">
@@ -161,8 +183,8 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
         </template>
       </div>
     </CloudRenders>
-    <AnalysisPanel v-if="path" :path="path" :client="client" :disabled="disabled || !!problem" @add="add($event,true)" />
-    <div v-if="loaded" class="mt-4 grid items-start gap-5 lg:grid-cols-[1fr_22rem]">
+    <AnalysisPanel v-if="AnalysisPanel && path && !plan" :path="path" :client="client" :disabled="disabled || !!problem" @add="add($event,true)" />
+    <div v-if="loaded" id="editor" class="mt-4 grid items-start gap-5 lg:grid-cols-[1fr_22rem]">
       <div class="min-w-0 lg:sticky lg:top-3">
         <Viewport ref="viewport" :scene="scene" :selected="selected" @select="selected = $event" />
         <div class="flex flex-wrap items-center gap-4 py-2 text-sm">
@@ -174,7 +196,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
           <span class="text-muted">Glisser pour tourner · Zoom à deux doigts ou à la molette</span>
         </div>
         <p v-if="problem" role="alert" class="text-red-900">{{ problem }}. Corrigez avant de sauvegarder.</p>
-        <p v-if="!scene.confirmed" class="text-sm text-amber-900">Dimensions d’exemple, non mesurées. Saisissez vos relevés avant de comparer les variantes.</p>
+        <p v-if="!scene.confirmed" class="text-sm text-amber-900">Dimensions d’exemple, non mesurées. Vérifiez vos relevés avant de valider l’aménagement.</p>
       </div>
       <fieldset :disabled="disabled" class="card grid min-w-0 gap-4 p-5">
         <h2>Pièce en mètres</h2>
@@ -218,29 +240,11 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
       </fieldset>
     </div>
     <section v-if="loaded && !project.archived" class="mt-8">
-      <h2>Trois pistes d’aménagement</h2>
-      <p class="my-3 text-sm text-muted">Variantes calculées par règles, sans rendu photo ni interprétation des notes. Les meubles en place sont conservés. Prix illustratifs en euros, hors travaux et livraison. Vérifiez les ouvertures et le passage sur place.</p>
+      <h2>Budget de la scène</h2>
+      <p class="my-3 text-sm text-muted">Prix indicatifs hors travaux et livraison. Vérifiez les ouvertures et le passage sur place.</p>
       <label>Budget mobilier (€)<input id="studio-budget" v-model.number="scene.budget" :disabled="disabled" type="number" min="0" class="max-w-48"></label>
       <p class="my-3">Mobilier à acheter : {{ cost }} € {{ cost > scene.budget ? '· Budget dépassé' : '' }}</p>
       <button v-if="before" class="underline" :disabled="disabled" @click="scene = before; before = undefined; selected = ''; message = ''">Annuler la variante et ses modifications</button>
-      <div class="grid gap-4 md:grid-cols-3">
-        <article v-for="choice in choices" :key="choice.name" class="card flex flex-col gap-3 p-5">
-          <svg class="h-40 w-full rounded-md border-8" :style="{borderColor:choice.scene.wall}"
-            :viewBox="`0 0 ${scene.width} ${scene.depth}`" role="img" :aria-label="`Plan : ${choice.name}`">
-            <rect :width="scene.width" :height="scene.depth" :fill="choice.scene.floor"/>
-            <rect v-for="obj in choice.scene.items" :key="obj.id" :fill="obj.color" stroke="#20372f" stroke-width=".02"
-              :x="obj.x-footprint(obj)[0]/2" :y="obj.z-footprint(obj)[1]/2"
-              :width="footprint(obj)[0]" :height="footprint(obj)[1]">
-              <title>{{ catalog[obj.kind][0] }}</title>
-            </rect>
-          </svg>
-          <h3 class="font-display text-2xl">{{ choice.name }} · {{ price(choice.scene) }} €</h3>
-          <p>{{ choice.description }}</p>
-          <p class="text-sm">Ajouts : {{ choice.scene.items.slice(scene.items.length).map(i => catalog[i.kind][0]).join(', ') || 'couleurs uniquement' }}</p>
-          <p v-if="choice.skipped.length" class="text-sm">Hors budget ou sans place : {{ choice.skipped.join(', ') }}</p>
-          <button class="primary mt-auto" :disabled="disabled" @click="apply(choice.scene)">Appliquer en 3D</button>
-        </article>
-      </div>
     </section>
   </main>
 </template>

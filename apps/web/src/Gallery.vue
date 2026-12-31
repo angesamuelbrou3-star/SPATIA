@@ -1,22 +1,22 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, reactive, ref } from 'vue'
-import { rooms, useProjects, type Draft, type Project } from './features/projects/projects'
-
-import { supabase } from './supabase'
+import { computed, defineAsyncComponent, onMounted, reactive, ref } from 'vue'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { rooms, localProjects, type Draft, type Project } from './features/projects/projects'
 import { useCloud } from './features/projects/cloud'
 import ProjectHistory from './features/projects/ProjectHistory.vue'
 import ProjectPhotos from './features/photos/ProjectPhotos.vue'
 
 const photos = ref<Project>()
 const Studio = defineAsyncComponent(() => import('./features/studio/Studio.vue'))
-const studio = ref<{ project: Project, path?: string }>()
-function openStudio(project: Project, path?: string) {
+const studio = ref<{ project: Project, path?: string, plan: boolean }>()
+function openStudio(project: Project, path?: string, plan = false) {
   photos.value = undefined
-  studio.value = { project, path }
+  studio.value = { project, path, plan }
   window.scrollTo(0, 0)
 }
-const props = defineProps<{ userId?: string }>()
-const store = props.userId && supabase ? useCloud(supabase, props.userId) : useProjects()
+const props = defineProps<{ userId: string, client: SupabaseClient, start?: boolean }>()
+const store = useCloud(props.client, props.userId)
+const local = ref(localProjects.read())
 const editing = ref(false)
 const archived = ref(false)
 const visible = computed(() => store.items.filter(item => item.archived === archived.value))
@@ -36,11 +36,13 @@ function openProject(project?: Project) {
   modal.value?.showModal()
 }
 
-async function submit() {
+async function submit(plan = false) {
   if (!await store.save(draft, selected.value, selected.value?.archived)) return
   archived.value = selected.value?.archived ?? false
-  notice.value = `« ${draft.title.trim()} » enregistré ${props.userId ? 'dans votre compte' : 'sur cet appareil'}.`
+  notice.value = `« ${draft.title.trim()} » enregistré dans votre compte.`
   modal.value?.close()
+  const project = store.items[0]
+  if (plan && project) openStudio(project, undefined, true)
 }
 
 async function toggleArchive(project: Project) {
@@ -48,22 +50,38 @@ async function toggleArchive(project: Project) {
     notice.value = `« ${project.title} » ${project.archived ? 'restauré' : 'archivé'}.`
   }
 }
+
+async function importLocal() {
+  for (const project of [...local.value].reverse()) {
+    if (!await store.save(project)) return
+    localProjects.remove(project.id)
+    local.value = local.value.filter(item => item.id !== project.id)
+    if (project.archived && !await store.save(project, store.items[0], true)) return
+  }
+  notice.value = 'Vos projets sont maintenant dans votre compte.'
+}
+
+onMounted(() => { if (props.start) openProject() })
 </script>
 
 <template>
-  <Studio v-if="studio && supabase" v-bind="studio" :client="supabase" @close="studio = undefined" />
+  <Studio v-if="studio" v-bind="studio" :client="client" @close="studio = undefined" />
   <main v-else class="wrap pb-16">
     <section class="hero grid md:grid-cols-2">
       <div class="flex flex-col items-start justify-center p-7 lg:p-14">
         <p class="eyebrow">Atelier d’intérieur</p>
         <h1 class="my-5">Mes projets</h1>
-        <p class="max-w-sm text-muted">{{ userId ? 'Ajoutez une photo puis ouvrez Studio 3D → Propositions IA pour imaginer trois ambiances en ligne.' : 'Choisissez une pièce et notez vos idées. Connectez-vous pour accéder aux photos et au Studio 3D.' }}</p>
+        <p class="max-w-sm text-muted">Écrivez ou dictez vos envies. Qwen propose des plans sans modélisation préalable, avec ou sans photo.</p>
         <button class="primary mt-7" :disabled="store.unavailable || store.busy" @click="openProject()">
           <span aria-hidden="true" class="text-xl">+</span> Nouveau projet
         </button>
       </div>
       <img class="h-full max-h-[420px] w-full object-cover" src="/atelier.svg" alt="">
     </section>
+    <aside v-if="local.length && !store.unavailable" class="card mt-6 flex flex-wrap items-center justify-between gap-4 p-5">
+      <p class="text-sm">{{ local.length }} projet{{ local.length > 1 ? 's' : '' }} sans compte sur cet appareil.</p>
+      <button class="primary" :disabled="store.busy" @click="importLocal">Ajouter à mon compte</button>
+    </aside>
     <section class="mt-9" aria-label="Galerie de projets">
       <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line">
         <div class="flex gap-6">
@@ -73,8 +91,7 @@ async function toggleArchive(project: Project) {
             <span class="ml-1 text-muted">{{ store.items.filter(p => p.archived === tab).length }}</span>
           </button>
         </div>
-        <button v-if="userId" :disabled="store.busy" @click="store.load()">Actualiser</button>
-        <p v-else class="pb-3 text-sm text-muted sm:pb-0">Sur ce navigateur uniquement, sans synchronisation.</p>
+        <button :disabled="store.busy" @click="store.load()">Actualiser</button>
       </div>
       <p role="status" class="wrap-anywhere text-sm text-muted not-empty:mt-4">{{ notice }}</p>
       <p v-if="store.busy" role="status">Synchronisation…</p>
@@ -98,7 +115,9 @@ async function toggleArchive(project: Project) {
               <span class="heading mt-7 block wrap-anywhere">{{ project.title }}</span>
               <span class="mt-2 line-clamp-3 wrap-anywhere text-sm text-muted">{{ project.notes }}</span>
             </button>
-            <div v-if="userId" class="mx-6 mb-3 flex flex-wrap gap-2">
+            <div class="mx-6 mb-3 flex flex-wrap gap-2">
+              <button v-if="!project.archived" class="primary" :disabled="store.busy"
+                @click="openStudio(project, undefined, true)">Décrire mon projet</button>
               <button class="rounded-full bg-ink px-4 font-medium text-white"
                 :disabled="store.busy" @click="photos = project">Photos</button>
               <button class="rounded-full border border-ink px-4" :disabled="store.busy" @click="openStudio(project)">Studio 3D</button>
@@ -112,12 +131,13 @@ async function toggleArchive(project: Project) {
       </template>
     </section>
   </main>
-  <ProjectPhotos v-if="photos && supabase" :project="photos" :client="supabase" @close="photos = undefined"
+  <ProjectPhotos v-if="photos" :project="photos" :client="client" @close="photos = undefined"
+    @plan="path => photos && openStudio(photos, path, true)"
     @analyze="path => photos && openStudio(photos, path)" />
   <dialog ref="modal" aria-labelledby="dialog-title" @cancel="store.busy && $event.preventDefault()" @close="editing = false; if (!store.unavailable) store.error = ''">
-    <form class="grid gap-5 p-6 sm:p-9" @submit.prevent="submit">
-      <h2 id="dialog-title">{{ selected ? (userId && archived ? 'Projet archivé' : 'Modifier le projet') : 'Nouveau projet' }}</h2>
-      <fieldset class="grid min-w-0 gap-5" :disabled="store.busy || !!(userId && selected?.archived)">
+    <form class="grid gap-5 p-6 sm:p-9" @submit.prevent="submit()">
+      <h2 id="dialog-title">{{ selected ? (archived ? 'Projet archivé' : 'Modifier le projet') : 'Nouveau projet' }}</h2>
+      <fieldset class="grid min-w-0 gap-5" :disabled="store.busy || !!selected?.archived">
       <label>Nom du projet
         <input v-model="draft.title" autofocus required maxlength="80" placeholder="Ex. Appartement des Lilas">
       </label>
@@ -128,12 +148,13 @@ async function toggleArchive(project: Project) {
         <textarea v-model="draft.notes" maxlength="1500" rows="3" placeholder="Ambiance, meubles à conserver, besoins…"></textarea>
       </label>
       </fieldset>
-      <ProjectHistory v-if="editing && userId && selected" :id="selected.id" />
-      <p v-if="!userId" class="text-sm text-muted">Ces informations restent dans ce navigateur. Effacer ses données supprimera vos projets.</p>
+      <ProjectHistory v-if="editing && selected" :id="selected.id" />
       <p v-if="store.error" role="alert" class="text-red-900">{{ store.error }}</p>
+      <button v-if="!selected" type="button" class="primary" :disabled="store.busy || !draft.title.trim()"
+        @click="submit(true)">Créer et décrire mon projet</button>
       <div class="flex flex-wrap justify-end gap-5">
         <button type="button" :disabled="store.busy" @click="modal?.close()">Fermer</button>
-        <button v-if="!userId || !selected?.archived" class="primary" :disabled="store.busy || store.unavailable || !draft.title.trim()">Enregistrer</button>
+        <button v-if="!selected?.archived" class="primary" :disabled="store.busy || store.unavailable || !draft.title.trim()">Enregistrer</button>
       </div>
     </form>
   </dialog>
